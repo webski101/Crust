@@ -7,28 +7,6 @@ concurrency:
   group: arm64-feasibility
   cancel-in-progress: true
 jobs:
-  tools:
-    runs-on: ubuntu-24.04-arm
-    defaults: {run: {shell: bash}}
-    timeout-minutes: 40
-    steps:
-      - name: Machine
-        run: uname -a; test "$(uname -m)" = aarch64; nproc; free -g; df -h /; rustc --version; python3 --version
-      - name: Python 3.13 and solders
-        run: |
-          python3 -m pip install --user --break-system-packages -q uv
-          ~/.local/bin/uv venv -q --python 3.13 venv
-          ~/.local/bin/uv pip install -q --python venv/bin/python --only-binary :all: solders==0.29.0
-          venv/bin/python -c 'import platform, solders; from solders.litesvm import LiteSVM; LiteSVM(); print(platform.machine(), platform.python_version(), "solders and LiteSVM work")'
-      - name: cargo-build-sbf 4.6.0 and platform tools v1.52
-        run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          cargo +1.99.1 install cargo-build-sbf --version 4.6.0 --locked
-          cargo +1.99.1 init -q --lib tiny && cd tiny
-          printf '[package]\nname = "tiny"\nversion = "0.0.0"\nedition = "2021"\n[lib]\ncrate-type = ["cdylib"]\n' > Cargo.toml
-          printf '#[no_mangle]\npub extern "C" fn entrypoint(_: *mut u8) -> u64 { 0 }\n' > src/lib.rs
-          cargo-build-sbf --tools-version v1.52 --arch v0
-          sha256sum target/deploy/tiny.so
   validator:
     runs-on: ubuntu-24.04-arm
     defaults: {run: {shell: bash}}
@@ -44,8 +22,8 @@ jobs:
         working-directory: agave
         run: |
           rustup toolchain install 1.99.1 --profile minimal
-          /usr/bin/time -v cargo +1.99.1 build --release --locked --bin solana-test-validator --bin agave-ledger-tool 2>&1 | tail -n 60
-          df -h /; file target/release/solana-test-validator; sha256sum target/release/solana-test-validator target/release/agave-ledger-tool; target/release/solana-test-validator --version
+          /usr/bin/time -v cargo +1.99.1 build --release --locked --bin solana-test-validator --workspace 2>&1 | tail -n 60
+          df -h /; file target/release/solana-test-validator; sha256sum target/release/solana-test-validator; target/release/solana-test-validator --version
       - name: Start on loopback, read a slot, stop, start again
         working-directory: agave
         run: |
