@@ -33,6 +33,17 @@ jobs:
       - run: cp "$RUNNER_TEMP/${{ matrix.name }}/wrapper/target/deploy/percolator_prog.so" evidence/
       - uses: actions/upload-artifact@v4
         with: {name: "${{ matrix.name }}", path: evidence, retention-days: 14}
+  difference:
+    needs: elf
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - *source
+      - uses: actions/download-artifact@v4
+        with: {path: built}
+      - run: python3 -B $HERE/replay.py difference --elf built/elf-x86-64/percolator_prog.so --other built/elf-arm64-a/percolator_prog.so --evidence evidence
+      - uses: actions/upload-artifact@v4
+        with: {name: elf-difference, path: evidence, retention-days: 14}
   agave:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -49,7 +60,11 @@ jobs:
     needs: [elf, agave]
     strategy:
       fail-fast: false
-      matrix: {name: [run-1, run-2]}
+      matrix:
+        include:                                    # the first two use the file that is the same as M24's
+          - {name: run-1, elf: elf-x86-64}
+          - {name: run-2, elf: elf-x86-64}
+          - {name: run-arm64-elf, elf: elf-arm64-a, more: --own-elf}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -67,7 +82,7 @@ jobs:
       - name: Replay with loopback only
         run: |
           sudo unshare --net bash -c 'ip link set lo up && exec setpriv --reuid "$1" --regid "$2" --clear-groups env HOME="$3" "${@:4}"' _ "$(id -u)" "$(id -g)" "$HOME" \
-            venv/bin/python -B $HERE/replay.py run --work work --elf built/elf-arm64-a/percolator_prog.so --validator built/agave/solana-test-validator --evidence evidence --name ${{ matrix.name }}
+            venv/bin/python -B $HERE/replay.py run --work work --elf built/${{ matrix.elf }}/percolator_prog.so --validator built/agave/solana-test-validator --evidence evidence --name ${{ matrix.name }} ${{ matrix.more }}
       - if: always()
         uses: actions/upload-artifact@v4
         with: {name: "${{ matrix.name }}", path: evidence, retention-days: 14}

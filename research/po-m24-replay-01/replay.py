@@ -2,11 +2,15 @@
 
     python replay.py elf --work NEW/FOLDER --evidence EVIDENCE --name elf-arm64-a      # the Percolator program from its pinned source
     python replay.py agave --work NEW/FOLDER --evidence EVIDENCE                       # the validator from its pinned source
+    python replay.py difference --elf ELF --other OTHER_ELF --evidence EVIDENCE        # where two builds differ
+    python replay.py sources --work FOLDER                                             # M24 and M25, before the network is cut
     python replay.py run --work FOLDER --elf ELF --validator VALIDATOR --evidence EVIDENCE --name run-1
 
-``run`` starts only where no network but loopback exists, see runner.yml. It calls the scripts of M24 and M25 as they are in Git.
+``run`` starts only where no network but loopback exists, see runner.yml. It calls the scripts of M24 and M25 as they are in Git. With
+--own-elf it first records that M24 refuses the ELF, and then calls M24's scripts through other_elf.py.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -14,6 +18,7 @@ from pathlib import Path
 import platform
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -95,6 +100,35 @@ def agave(args):
                           "validator": text(built, "--version"), "validator_bytes": built.stat().st_size, "validator_sha256": sha(built)})
 
 
+def sections(elf):
+    """{name: bytes} of an ELF."""
+    table, (size, count, names) = struct.unpack_from("<Q", elf, 40)[0], struct.unpack_from("<HHH", elf, 58)
+    rows = [struct.unpack_from("<IIQQQQIIQQ", elf, table + n * size) for n in range(count)]
+    title = lambda row: elf[rows[names][4] + row[0]:].split(b"\0", 1)[0].decode()
+    return {title(row): elf[row[4]:row[4] + row[5]] for row in rows if row[1]}
+
+
+def difference(args):
+    """Compares two builds of the same length, section by section. For the code it leaves out the targets of internal calls, which move with the functions."""
+    one, other = (sections(path.read_bytes()) for path in (args.elf, args.other))
+    if [(name, len(data)) for name, data in one.items()] != [(name, len(data)) for name, data in other.items()]:
+        raise SystemExit("the two files have different sections")
+    words = [[data[".text"][at:at + 8] for at in range(0, len(data[".text"]), 8)] for data in (one, other)]
+    plain = [[word[:4] + bytes(4) if word[0] == 0x85 and word[1] >> 4 == 1 else word for word in side] for side in words]
+    places, regions = [at for at, pair in enumerate(zip(*plain)) if pair[0] != pair[1]], []
+    for at in places:
+        if regions and at - regions[-1][1] <= 300:                                       # one region, as long as the next difference is near
+            regions[-1][1] = at
+        else:
+            regions.append([at, at])
+    count = [[Counter(side[first:last + 1]) for side in plain] for first, last in regions]
+    write(args, "elf-difference", {
+        "elf_sha256": sha(args.elf), "other_sha256": sha(args.other), "bytes_that_differ": {name: sum(a != b for a, b in zip(data, other[name])) for name, data in one.items() if data != other[name]},
+        "sections_that_are_the_same": [name for name, data in one.items() if data == other[name]],
+        "code": {"instructions": len(words[0]), "different": sum(a != b for a, b in zip(*words)), "different_besides_call_targets": len(places),
+                 "regions": [{"first": first, "last": last, "instructions_without_a_twin_in_the_other_file": sum((a - b).values())} for (first, last), (a, b) in zip(regions, count)]}})
+
+
 def isolated():
     """Only loopback exists, and an address outside cannot be reached."""
     names = [name for _, name in socket.if_nameindex()]
@@ -117,23 +151,31 @@ def run(args):
                    "changed_files": text("git", "-C", work / name, "status", "--porcelain").splitlines()} for name in ("m24", "m25")}
     if any((pin["commit"], pin["tree"], pin["changed_files"]) != (*PINS[name][1:], []) for name, pin in pins.items()):
         raise SystemExit(f"not the pinned sources: {pins}")
+    script = lambda name: [*python, name]
+    if args.own_elf:
+        refused = subprocess.run([*python, "compare.py", str(program)], cwd=work / "m24" / M24, env=here, capture_output=True, text=True)
+        (out / "m24-refusal.log").write_text(f"{refused.stdout}{refused.stderr}exit code {refused.returncode}\n")
+        if refused.returncode != 1 or not refused.stderr.startswith("not a Percolator build this milestone knows"):
+            raise SystemExit("M24 did not refuse this ELF")
+        script = lambda name: [*python, str(Path(__file__).resolve().parent / "other_elf.py"), str(program), name]
     began, m24, ledger = time.time(), work / "m24" / M24, work / f"ledger-{args.name}"
-    logged(out / "validator-run.log", *python, "local_run.py", "--validator", validator, "--elf", program, "--output", ledger, cwd=m24, env=here)
+    logged(out / "validator-run.log", *script("local_run.py"), "--validator", validator, "--elf", program, "--output", ledger, cwd=m24, env=here)
     shutil.copy(ledger / "agave-receipt.json", out)
 
     def compare(name, receipt):
         with (out / f"{name}.json").open("w") as file:
-            return subprocess.Popen([*python, "compare.py", str(program), str(receipt)], cwd=m24, env=here, stdout=file)
+            return subprocess.Popen([*script("compare.py"), str(program), str(receipt)], cwd=m24, env=here, stdout=file)
     both = compare("compare", out.resolve() / "agave-receipt.json"), compare("compare-original", m24 / "agave-receipt.json")
     if any(child.wait() for child in both):
         raise SystemExit("compare.py found a difference")
     logged(out / "tests.log", *python, "-m", "unittest", "discover", "-v", "-s", M24, "-p", "test_*.py", cwd=work / "m24", env=here)
     logged(out / "tests.log", *python, "-m", "unittest", "discover", "-v", "-s", M25, "-p", "test_*.py", cwd=work / "m25")
-    copy = work / f"m24-with-{args.name}"                                               # M24's own tests once more, now reading the two new receipts
-    shutil.copytree(work / "m24/research", copy / "research")
-    shutil.copy(out / "agave-receipt.json", copy / M24 / "agave-receipt.json")
-    shutil.copy(out / "compare.json", copy / M24 / "receipt.json")
-    logged(out / "tests.log", *python, "-m", "unittest", "discover", "-v", "-s", M24, "-p", "test_*.py", cwd=copy, env=here)
+    if not args.own_elf:                                                                # they require an ELF that M24 knows
+        copy = work / f"m24-with-{args.name}"                                           # M24's own tests once more, now reading the two new receipts
+        shutil.copytree(work / "m24/research", copy / "research")
+        shutil.copy(out / "agave-receipt.json", copy / M24 / "agave-receipt.json")
+        shutil.copy(out / "compare.json", copy / M24 / "receipt.json")
+        logged(out / "tests.log", *python, "-m", "unittest", "discover", "-v", "-s", M24, "-p", "test_*.py", cwd=copy, env=here)
     (out / "m25-controls.json").write_text(json.dumps(controls.run(work / "m25"), indent=1) + "\n")
     genesis = ledger / "ledger/genesis.bin"
     write(args, f"{args.name}/environment", {"machine": machine(), "network": network, "sources": pins, "solders": text(*python, "-c", "import solders; print(solders.__version__)"),
@@ -143,19 +185,21 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=("elf", "agave", "sources", "run"))
-    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("step", choices=("elf", "agave", "difference", "sources", "run"))
+    parser.add_argument("--work", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--elf", type=Path)
+    parser.add_argument("--other", type=Path)
     parser.add_argument("--validator", type=Path)
+    parser.add_argument("--own-elf", action="store_true")
     args = parser.parse_args()
-    if args.step == "sources":                                                          # before the network is cut
+    if args.step == "sources":
         for name in ("m24", "m25"):
             print(fetch(name, args.work / name))
         return
     args.evidence.mkdir(parents=True, exist_ok=True)
-    {"elf": elf, "agave": agave, "run": run}[args.step](args)
+    {"elf": elf, "agave": agave, "difference": difference, "run": run}[args.step](args)
 
 
 if __name__ == "__main__":
