@@ -1,4 +1,4 @@
-# ARM64 feasibility check
+# PO-M24-REPLAY-01 on a GitHub-hosted ARM64 machine
 
-Does a GitHub-hosted ARM64 Linux machine build and start an Agave 4.5.2 test validator, and do the other tools install? Nothing else.
-It is not bounty work and holds no result for one. Loopback only, no keys, no public network transactions.
+This branch only runs the replay of [issue 1237](https://github.com/Solizardking/Crust/issues/1237). The steps are in `research/po-m24-replay-01/`.
+The validator runs with loopback only, test keys that exist only during a run, and no public network transactions.
